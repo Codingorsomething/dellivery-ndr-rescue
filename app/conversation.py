@@ -74,6 +74,10 @@ def decide(
     if state == State.OPTED_OUT:
         return Decision(State.OPTED_OUT, Action.NONE, None)
 
+    # Resolved and handed-off conversations are terminal states.
+    if state in (State.RESOLVED, State.HANDOFF):
+        return Decision(state, Action.NONE, None)
+
     # Abuse: politely close the conversation.
     if intent == Intent.ABUSE:
         return Decision(

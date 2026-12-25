@@ -51,3 +51,17 @@ def test_slot_request_collects_details():
     result = decide(State.OPEN, Intent.SLOT_REQUEST)
     assert result.state == State.AWAITING_DETAILS
     assert result.action == Action.COLLECT_SLOT
+
+
+def test_resolved_conversation_cannot_be_reopened():
+    result = decide(State.RESOLVED, Intent.CONFIRM)
+    assert result.state == State.RESOLVED
+    assert result.action == Action.NONE
+    assert result.reply is None
+
+
+def test_handoff_conversation_is_terminal():
+    result = decide(State.HANDOFF, Intent.SLOT_REQUEST)
+    assert result.state == State.HANDOFF
+    assert result.action == Action.NONE
+    assert result.reply is None
