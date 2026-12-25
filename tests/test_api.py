@@ -307,3 +307,73 @@ def test_customer_confirmation_executes_action(client, monkeypatch):
     assert len(executed) == 1
     assert executed[0] == conversation_id
     assert "scheduled" in data["reply"].lower()
+from app.tms import TMSUnavailable
+
+
+def test_stop_suppresses_shipment_and_calls_tms(client, monkeypatch):
+    calls = []
+
+    class FakeTMS:
+        async def opt_out(self, awb, conversation_id):
+            calls.append((awb, conversation_id))
+            return {"status": "success"}
+
+    monkeypatch.setattr(app.state, "tms", FakeTMS(), raising=False)
+
+    conversation_id = create_test_conversation(client, "STOP-001")
+
+    response = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "STOP"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "OPTED_OUT"
+    assert len(calls) == 1
+    assert calls[0][1] == conversation_id
+
+    # A second NDR for the same shipment must also be suppressed.
+    record = {
+        "ndr_id": "MESSAGE-STOP-SECOND",
+        "awb": "AWB-MESSAGE-STOP-001",
+        "brand": "Test Brand",
+        "reason_code": "customer_unreachable",
+        "payment_mode": "COD",
+        "cod_amount": 500,
+    }
+
+    created = client.post(
+        "/api/webhooks/ndr",
+        headers={"X-Webhook-Secret": "test-webhook-secret"},
+        json=record,
+    )
+
+    second_id = created.json()["conversation_id"]
+
+    blocked = client.post(
+        f"/api/conversations/{second_id}/messages",
+        json={"text": "Please deliver tomorrow"},
+    )
+
+    assert blocked.status_code == 200
+    assert blocked.json()["state"] == "OPTED_OUT"
+    assert blocked.json()["reply"] is None
+
+
+def test_stop_remains_active_when_tms_fails(client, monkeypatch):
+    class FailingTMS:
+        async def opt_out(self, awb, conversation_id):
+            raise TMSUnavailable("Sandbox unavailable")
+
+    monkeypatch.setattr(app.state, "tms", FailingTMS(), raising=False)
+
+    conversation_id = create_test_conversation(client, "STOP-FAIL")
+
+    response = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "STOP"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "OPTED_OUT"
+    assert response.json()["outcome"] == "OPT_OUT_TMS_SYNC_PENDING"

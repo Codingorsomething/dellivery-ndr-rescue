@@ -12,14 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.db import SessionLocal, get_db
 from app.ingestion import InvalidNDREvent, ingest_ndr_record
-from app.tms import TMS
+from app.tms import TMS, TMSRejected, TMSUnavailable
 from app.worker import run_polling_worker
-from app.conversation import Intent, State
+from app.conversation import Action, Intent, State
 from app.conversation_service import process_intent
 from app.action_executor import execute_confirmed_action
 from app.message_understanding import detect_intent, detect_language
 from app.delivery_details import parse_delivery_request
-from app.models import Conversation, Message
+from app.models import Conversation, Message, Shipment
 
 load_dotenv()
 
@@ -176,6 +176,24 @@ async def receive_customer_message(
 
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    shipment = db.get(Shipment, conversation.awb)
+
+    if shipment is not None and shipment.opted_out:
+        conversation.state = State.OPTED_OUT.value
+        conversation.pending_action = None
+        conversation.pending_details = None
+        conversation.resolved_at = conversation.resolved_at or __import__(
+            "app.models", fromlist=["utc_now"]
+        ).utc_now()
+        db.commit()
+
+        return {
+            "conversation_id": conversation_id,
+            "state": State.OPTED_OUT.value,
+            "intent": "NONE",
+            "language": conversation.language,
+            "reply": None,
+        }
 
     if conversation.state == State.OPTED_OUT.value:
         return {
@@ -254,6 +272,44 @@ async def receive_customer_message(
     except ValueError:
         db.rollback()
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if decision.action == Action.OPT_OUT:
+        shipment = db.get(Shipment, conversation.awb)
+
+        if shipment is not None:
+            shipment.opted_out = True
+
+            related_conversations = (
+                db.query(Conversation)
+                .filter(Conversation.awb == conversation.awb)
+                .all()
+            )
+
+            for related in related_conversations:
+                related.state = State.OPTED_OUT.value
+                related.pending_action = None
+                related.pending_details = None
+                related.resolved_at = related.resolved_at or __import__(
+                    "app.models", fromlist=["utc_now"]
+                ).utc_now()
+
+            db.commit()
+
+            tms = getattr(app.state, "tms", None)
+
+            if tms is not None:
+                try:
+                    await tms.opt_out(
+                        awb=conversation.awb,
+                        conversation_id=conversation_id,
+                    )
+                except (TMSUnavailable, TMSRejected):
+                    conversation.human_takeover = True
+                    conversation.outcome = "OPT_OUT_TMS_SYNC_PENDING"
+                    db.commit()
+            else:
+                conversation.human_takeover = True
+                conversation.outcome = "OPT_OUT_TMS_SYNC_PENDING"
+                db.commit()
 
     reply = decision.reply
 
