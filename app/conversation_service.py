@@ -1,4 +1,3 @@
-
 import json
 
 from sqlalchemy.orm import Session
@@ -66,6 +65,32 @@ def process_intent(
                 f"Reply YES to confirm or NO to cancel."
             ),
             pending_action=Action.SCHEDULE_REATTEMPT,
+        )
+
+    # A corrected address must be shown back to the customer
+    # for explicit confirmation before any TMS write.
+    if (
+        intent == Intent.DETAILS_PROVIDED
+        and pending_action == Action.UPDATE_ADDRESS
+        and pending_details
+    ):
+        line1 = pending_details["line1"]
+        landmark = pending_details["landmark"]
+        city = pending_details["city"]
+        pincode = pending_details["pincode"]
+
+        decision = Decision(
+            state=State.AWAITING_CONFIRMATION,
+            action=Action.VALIDATE_AND_CONFIRM,
+            reply=(
+                "Please confirm your corrected delivery address:\n"
+                f"{line1}\n"
+                f"Landmark: {landmark}\n"
+                f"City: {city}\n"
+                f"Pincode: {pincode}\n\n"
+                "Reply YES to confirm or NO to cancel."
+            ),
+            pending_action=Action.UPDATE_ADDRESS,
         )
 
     conversation.state = decision.state.value

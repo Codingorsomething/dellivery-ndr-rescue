@@ -21,6 +21,7 @@ from app.message_understanding import detect_intent, detect_language
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
+from app.address_details import parse_address_details
 
 load_dotenv()
 
@@ -179,6 +180,7 @@ async def receive_customer_message(
 
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+
     shipment = db.get(Shipment, conversation.awb)
 
     if shipment is not None and shipment.opted_out:
@@ -210,6 +212,61 @@ async def receive_customer_message(
     language = detect_language(message_text)
     intent = detect_intent(message_text)
 
+    special_reply = None
+    pending_details = None
+
+    # Address collection takes priority while an address update is pending.
+    pending_address = (
+        conversation.state == State.AWAITING_DETAILS.value
+        and conversation.pending_action == Action.UPDATE_ADDRESS.value
+    )
+
+    address_details = None
+
+    if pending_address and intent not in {Intent.STOP, Intent.ABUSE}:
+        address_details = parse_address_details(message_text)
+
+        if address_details is None:
+            intent = Intent.UNKNOWN
+            special_reply = (
+                "Please send the corrected address in this format:\n"
+                "House number and street | Landmark | City | 6-digit pincode"
+            )
+        else:
+            tms = get_request_tms(getattr(app.state, "tms", None))
+
+            if tms is None:
+                intent = Intent.UNKNOWN
+                special_reply = (
+                    "Address validation is temporarily unavailable. "
+                    "Please try again shortly."
+                )
+            else:
+                try:
+                    pincode_result = await tms.pincode(
+                        address_details["pincode"]
+                    )
+
+                    if (
+                        pincode_result.get("valid") is True
+                        and pincode_result.get("serviceable") is True
+                    ):
+                        intent = Intent.DETAILS_PROVIDED
+                        pending_details = address_details
+                    else:
+                        intent = Intent.UNKNOWN
+                        special_reply = (
+                            "Sorry, delivery is not available at that pincode. "
+                            "Please check it and send the complete address again."
+                        )
+
+                except (TMSUnavailable, TMSRejected):
+                    intent = Intent.UNKNOWN
+                    special_reply = (
+                        "I couldn't validate that pincode right now. "
+                        "Please try again shortly."
+                    )
+
     db.add(
         Message(
             conversation_id=conversation_id,
@@ -220,9 +277,6 @@ async def receive_customer_message(
 
     conversation.language = language
     db.commit()
-
-    pending_details = None
-    special_reply = None
 
     if intent == Intent.SLOT_REQUEST:
         parsed = parse_delivery_request(message_text)
@@ -275,6 +329,7 @@ async def receive_customer_message(
     except ValueError:
         db.rollback()
         raise HTTPException(status_code=404, detail="Conversation not found")
+
     if decision.action == Action.OPT_OUT:
         shipment = db.get(Shipment, conversation.awb)
 
