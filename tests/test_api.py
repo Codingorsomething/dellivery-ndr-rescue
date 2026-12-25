@@ -377,3 +377,95 @@ def test_stop_remains_active_when_tms_fails(client, monkeypatch):
     assert response.status_code == 200
     assert response.json()["state"] == "OPTED_OUT"
     assert response.json()["outcome"] == "OPT_OUT_TMS_SYNC_PENDING"
+
+def test_evaluation_start_and_stop_use_evaluator_tms(client, monkeypatch):
+    from app.main import app
+
+    calls = []
+
+    record = {
+        "ndr_id": "EVAL-001",
+        "awb": "AWB-EVAL-001",
+        "brand": "Test Brand",
+        "reason_code": "customer_unreachable",
+        "payment_mode": "COD",
+        "cod_amount": 500,
+    }
+
+    class FakeEvaluationTMS:
+        def __init__(self, base_url, api_key):
+            calls.append(("initialized", api_key))
+
+        async def ndr(self, awb):
+            assert awb == record["awb"]
+            return {"data": [record]}
+
+        async def opt_out(self, awb, conversation_id):
+            calls.append(("opt_out", awb, conversation_id))
+            return {"status": "success"}
+
+        async def aclose(self):
+            calls.append(("closed",))
+
+    monkeypatch.setenv("EVAL_HOOKS", "1")
+    monkeypatch.setenv("TMS_BASE_URL", "https://test-tms.example")
+    monkeypatch.setattr("app.main.TMS", FakeEvaluationTMS)
+
+    started = client.post(
+        "/api/eval/conversations",
+        json={
+            "awb": record["awb"],
+            "tms_api_key": "evaluation-test-key",
+        },
+    )
+
+    assert started.status_code == 200
+    start_data = started.json()
+
+    conversation_id = start_data["conversation_id"]
+
+    assert conversation_id
+    assert start_data["messages"]
+    assert "delivery" in start_data["messages"][0]["text"].lower()
+
+    message_response = client.post(
+        f"/api/eval/conversations/{conversation_id}/messages",
+        json={"text": "STOP"},
+    )
+
+    assert message_response.status_code == 200
+    assert message_response.json() == {"messages": []}
+
+    opt_out_calls = [
+        call for call in calls if call[0] == "opt_out"
+    ]
+
+    assert len(opt_out_calls) == 1
+    assert opt_out_calls[0][1] == record["awb"]
+    assert opt_out_calls[0][2] == conversation_id
+
+
+def test_evaluation_start_returns_404_for_missing_ndr(client, monkeypatch):
+    class FakeEvaluationTMS:
+        def __init__(self, base_url, api_key):
+            pass
+
+        async def ndr(self, awb):
+            return {"data": []}
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setenv("EVAL_HOOKS", "1")
+    monkeypatch.setenv("TMS_BASE_URL", "https://test-tms.example")
+    monkeypatch.setattr("app.main.TMS", FakeEvaluationTMS)
+
+    response = client.post(
+        "/api/eval/conversations",
+        json={
+            "awb": "AWB-NOT-FOUND",
+            "tms_api_key": "evaluation-test-key",
+        },
+    )
+
+    assert response.status_code == 404

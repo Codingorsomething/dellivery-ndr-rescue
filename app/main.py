@@ -20,6 +20,7 @@ from app.action_executor import execute_confirmed_action
 from app.message_understanding import detect_intent, detect_language
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment
+from app.evaluation import EvaluationSessions, use_tms, get_request_tms
 
 load_dotenv()
 
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI):
         logger.info("TMS client initialized")
 
     app.state.tms = tms
+    app.state.eval_sessions = EvaluationSessions()
 
     if polling_enabled:
         interval = int(os.getenv("NDR_POLL_INTERVAL_SECONDS", "60"))
@@ -82,6 +84,7 @@ async def lifespan(app: FastAPI):
         if tms is not None:
             await tms.aclose()
 
+        await app.state.eval_sessions.close_all()
         app.state.tms = None
         logger.info("Application shutdown complete")
 
@@ -294,7 +297,7 @@ async def receive_customer_message(
 
             db.commit()
 
-            tms = getattr(app.state, "tms", None)
+            tms = get_request_tms(getattr(app.state, "tms", None))
 
             if tms is not None:
                 try:
@@ -318,7 +321,7 @@ async def receive_customer_message(
 
     # A customer confirmation must trigger the real TMS write.
     if decision.state == State.READY_FOR_WRITE:
-        tms = getattr(app.state, "tms", None)
+        tms = get_request_tms(getattr(app.state, "tms", None))
 
         if tms is None:
             raise HTTPException(
@@ -357,3 +360,160 @@ async def receive_customer_message(
         "pending_action": conversation.pending_action,
         "outcome": conversation.outcome,
     }
+
+class EvalStartRequest(BaseModel):
+    awb: str = Field(min_length=1, max_length=100)
+    tms_api_key: str = Field(min_length=1)
+
+
+def ensure_eval_enabled():
+    if os.getenv("EVAL_HOOKS", "0") != "1":
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.post(
+    "/api/eval/conversations",
+    include_in_schema=os.getenv("EVAL_HOOKS", "0") == "1",
+)
+async def start_evaluation_conversation(
+    request: EvalStartRequest,
+    db: Session = Depends(get_db),
+):
+    ensure_eval_enabled()
+
+    base_url = os.getenv("TMS_BASE_URL")
+    if not base_url:
+        raise HTTPException(
+            status_code=503,
+            detail="TMS configuration is unavailable",
+        )
+
+    tms = TMS(base_url, request.tms_api_key)
+
+    try:
+        ndr_response = await tms.ndr(request.awb)
+
+        records = ndr_response.get("data", [])
+        if not isinstance(records, list):
+            raise HTTPException(
+                status_code=502,
+                detail="Invalid NDR response from TMS",
+            )
+
+        matching_records = [
+            record
+            for record in records
+            if isinstance(record, dict)
+            and record.get("awb") == request.awb
+        ]
+
+        if not matching_records:
+            raise HTTPException(
+                status_code=404,
+                detail="NDR record not found",
+            )
+
+        if len(matching_records) != 1:
+            raise HTTPException(
+                status_code=502,
+                detail="Ambiguous NDR response",
+            )
+
+        record = matching_records[0]
+
+        event, conversation, created = ingest_ndr_record(db, record)
+
+        existing_message = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation.id,
+                Message.direction == "OUTBOUND",
+            )
+            .first()
+        )
+
+        if existing_message is None:
+            greeting = (
+                "Hello! We couldn't complete your delivery. "
+                "Would you like us to arrange another delivery attempt?"
+            )
+
+            db.add(
+                Message(
+                    conversation_id=conversation.id,
+                    direction="OUTBOUND",
+                    text=greeting,
+                )
+            )
+            db.commit()
+            messages = [{"text": greeting}]
+        else:
+            messages = [{"text": existing_message.text}]
+
+        await app.state.eval_sessions.register(
+            conversation.id,
+            tms,
+        )
+
+        return {
+            "conversation_id": conversation.id,
+            "messages": messages,
+        }
+
+    except HTTPException:
+        await tms.aclose()
+        raise
+    except (TMSUnavailable, TMSRejected):
+        await tms.aclose()
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to retrieve NDR from TMS",
+        )
+    except InvalidNDREvent:
+        await tms.aclose()
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid NDR record",
+        )
+    except Exception:
+        await tms.aclose()
+        logger.exception("Evaluation conversation creation failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to start evaluation conversation",
+        )
+
+
+@app.post(
+    "/api/eval/conversations/{conversation_id}/messages",
+    include_in_schema=os.getenv("EVAL_HOOKS", "0") == "1",
+)
+async def send_evaluation_message(
+    conversation_id: str,
+    request: MessageRequest,
+    db: Session = Depends(get_db),
+):
+    ensure_eval_enabled()
+
+    tms = await app.state.eval_sessions.get(conversation_id)
+
+    if tms is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Evaluation session not found or expired",
+        )
+
+    with use_tms(tms):
+        result = await receive_customer_message(
+            conversation_id=conversation_id,
+            request=request,
+            db=db,
+        )
+
+    messages = (
+        [{"text": result["reply"]}]
+        if result.get("reply")
+        else []
+    )
+
+    return {"messages": messages}
