@@ -1,0 +1,303 @@
+
+import asyncio
+import hmac
+import logging
+import os
+from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.db import SessionLocal, get_db
+from app.ingestion import InvalidNDREvent, ingest_ndr_record
+from app.tms import TMS
+from app.worker import run_polling_worker
+from app.conversation import Intent, State
+from app.conversation_service import process_intent
+from app.action_executor import execute_confirmed_action
+from app.message_understanding import detect_intent, detect_language
+from app.delivery_details import parse_delivery_request
+from app.models import Conversation, Message
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+
+class IntentRequest(BaseModel):
+    intent: Intent
+
+
+class MessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    tms = None
+    worker_task = None
+
+    polling_enabled = os.getenv("ENABLE_NDR_POLLING", "0") == "1"
+    base_url = os.getenv("TMS_BASE_URL")
+    api_key = os.getenv("TMS_API_KEY")
+
+    if polling_enabled and (not base_url or not api_key):
+        raise RuntimeError("TMS configuration is incomplete")
+
+    if base_url and api_key:
+        tms = TMS(base_url, api_key)
+        logger.info("TMS client initialized")
+
+    app.state.tms = tms
+
+    if polling_enabled:
+        interval = int(os.getenv("NDR_POLL_INTERVAL_SECONDS", "60"))
+
+        if interval < 5:
+            raise RuntimeError("Polling interval must be at least 5 seconds")
+
+        worker_task = asyncio.create_task(
+            run_polling_worker(
+                tms=tms,
+                session_factory=SessionLocal,
+                interval=interval,
+            )
+        )
+
+        logger.info("NDR polling worker started")
+
+    try:
+        yield
+    finally:
+        if worker_task is not None:
+            worker_task.cancel()
+
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
+
+        if tms is not None:
+            await tms.aclose()
+
+        app.state.tms = None
+        logger.info("Application shutdown complete")
+
+
+app = FastAPI(
+    title="Dellivery NDR Rescue",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy"}
+
+
+@app.post("/api/webhooks/ndr")
+def receive_ndr_webhook(
+    record: dict,
+    x_webhook_secret: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    expected_secret = os.getenv("TMS_WEBHOOK_SECRET")
+
+    if not expected_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook authentication is not configured",
+        )
+
+    if not x_webhook_secret or not hmac.compare_digest(
+        x_webhook_secret,
+        expected_secret,
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    try:
+        event, conversation, created = ingest_ndr_record(db, record)
+    except InvalidNDREvent:
+        raise HTTPException(status_code=422, detail="Invalid NDR event")
+
+    return {
+        "status": "created" if created else "duplicate",
+        "event_id": event.event_id,
+        "conversation_id": conversation.id,
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/intent")
+def handle_conversation_intent(
+    conversation_id: str,
+    request: IntentRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        decision = process_intent(
+            db=db,
+            conversation_id=conversation_id,
+            intent=request.intent,
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
+
+    return {
+        "conversation_id": conversation_id,
+        "state": decision.state.value,
+        "action": decision.action.value,
+        "reply": decision.reply,
+        "pending_action": (
+            decision.pending_action.value
+            if decision.pending_action
+            else None
+        ),
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/messages")
+async def receive_customer_message(
+    conversation_id: str,
+    request: MessageRequest,
+    db: Session = Depends(get_db),
+):
+    message_text = request.text.strip()
+
+    if not message_text:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+
+    conversation = db.get(Conversation, conversation_id)
+
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    if conversation.state == State.OPTED_OUT.value:
+        return {
+            "conversation_id": conversation_id,
+            "state": State.OPTED_OUT.value,
+            "intent": "NONE",
+            "language": conversation.language,
+            "reply": None,
+        }
+
+    language = detect_language(message_text)
+    intent = detect_intent(message_text)
+
+    db.add(
+        Message(
+            conversation_id=conversation_id,
+            direction="INBOUND",
+            text=message_text,
+        )
+    )
+
+    conversation.language = language
+    db.commit()
+
+    pending_details = None
+    special_reply = None
+
+    if intent == Intent.SLOT_REQUEST:
+        parsed = parse_delivery_request(message_text)
+
+        if parsed.valid:
+            pending_details = {
+                "date": parsed.delivery_date.isoformat(),
+                "slot": parsed.slot,
+            }
+
+        elif (
+            parsed.reason == "sunday_not_available"
+            and parsed.suggested_date
+            and parsed.slot
+        ):
+            pending_details = {
+                "date": parsed.suggested_date.isoformat(),
+                "slot": parsed.slot,
+            }
+            special_reply = "Sunday delivery isn't available. "
+
+        elif parsed.reason == "slot_not_recognised":
+            special_reply = (
+                "Which delivery slot would you prefer: "
+                "morning, afternoon or evening?"
+            )
+
+        elif parsed.reason == "date_not_recognised":
+            special_reply = (
+                "Which eligible date would you prefer? "
+                "Please choose today or a date within the next 3 days."
+            )
+
+        elif parsed.reason == "date_out_of_range":
+            special_reply = (
+                "We can schedule delivery only within the next 3 days. "
+                "Please choose another date."
+            )
+
+        elif parsed.reason == "invalid_date":
+            special_reply = "That date doesn't look valid. Please try again."
+
+    try:
+        decision = process_intent(
+            db=db,
+            conversation_id=conversation_id,
+            intent=intent,
+            pending_details=pending_details,
+        )
+    except ValueError:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    reply = decision.reply
+
+    if special_reply:
+        reply = special_reply + (reply or "")
+
+    # A customer confirmation must trigger the real TMS write.
+    if decision.state == State.READY_FOR_WRITE:
+        tms = getattr(app.state, "tms", None)
+
+        if tms is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Delivery scheduling is temporarily unavailable",
+            )
+
+        result = await execute_confirmed_action(
+            db=db,
+            conversation_id=conversation_id,
+            tms=tms,
+        )
+
+        reply = result["message"]
+
+    if reply:
+        db.add(
+            Message(
+                conversation_id=conversation_id,
+                direction="OUTBOUND",
+                text=reply,
+            )
+        )
+        db.commit()
+
+    # Reload because the executor may have changed the conversation state.
+    db.refresh(conversation)
+
+    return {
+        "conversation_id": conversation_id,
+        "intent": intent.value,
+        "language": language,
+        "state": conversation.state,
+        "action": decision.action.value,
+        "reply": reply,
+        "pending_action": conversation.pending_action,
+        "outcome": conversation.outcome,
+    }

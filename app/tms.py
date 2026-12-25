@@ -18,19 +18,26 @@ class TMSUnavailable(Exception):
 
 class RateLimiter:
     def __init__(self, limit=28, window=60.0):
-        self.limit, self.window, self.calls = limit, window, deque()
+        self.limit = limit
+        self.window = window
+        self.calls = deque()
         self.lock = asyncio.Lock()
 
     async def acquire(self):
-        async with self.lock:
-            while True:
+        while True:
+            async with self.lock:
                 now = time.monotonic()
+
                 while self.calls and now - self.calls[0] >= self.window:
                     self.calls.popleft()
+
                 if len(self.calls) < self.limit:
                     self.calls.append(now)
                     return
-                await asyncio.sleep(self.window - (now - self.calls[0]))
+
+                wait_time = self.window - (now - self.calls[0])
+
+            await asyncio.sleep(wait_time)
 
 
 _limiters: dict[str, RateLimiter] = {}  # one per API key
@@ -51,7 +58,8 @@ class TMS:
         self.api_key = api_key
         self.limiter = _limiters.setdefault(api_key, RateLimiter())
         self.max_tries, self.backoff = max_tries, backoff
-
+    async def aclose(self):
+        await self.http.aclose()
     async def _request(self, method, path, **kw):
         last = None
         for attempt in range(self.max_tries):
@@ -67,7 +75,7 @@ class TMS:
                 elif r.status_code < 400:
                     return r.json()
                 elif r.status_code < 500:
-                    raise TMSRejected(f"{r.status_code}: {r.text}")
+                    raise TMSRejected(f"TMS rejected request with HTTP {r.status_code}")
                 last = f"HTTP {r.status_code}"
             if attempt < self.max_tries - 1:
                 await asyncio.sleep(wait)
@@ -77,10 +85,17 @@ class TMS:
         page = 1
         while page:
             data = await self._request("GET", "/v1/ndr", params={
-                "status": status, "page": page, "per_page": 50})
-            # The list's field name is undocumented; confirm with scripts/probe.py
-            for item in next(v for v in data.values() if isinstance(v, list)):
+                "status": status, "page": page, "per_page": 50
+            })
+
+            records = data.get("data")
+
+            if not isinstance(records, list):
+                raise TMSUnavailable("Unexpected NDR pagination response")
+
+            for item in records:
                 yield item
+
             page = data.get("next_page")
 
     async def ndr(self, awb):
@@ -105,12 +120,18 @@ class TMS:
         return await self._write(awb, "reattempt",
                                  {"date": day.isoformat(), "slot": slot, "note": note},
                                  conversation_id)
-
     async def address(self, awb, line1, landmark, city, pincode, conversation_id):
-        return await self._write(awb, "address", {
-            "line1": line1, "landmark": landmark, "city": city, "pincode": pincode},
-            conversation_id)
+            serviceability = await self.pincode(pincode)
 
+            if not serviceability.get("valid") or not serviceability.get("serviceable"):
+                raise TMSRejected("Pincode is invalid or not serviceable")
+
+            return await self._write(awb, "address", {
+                "line1": line1,
+                "landmark": landmark,
+                "city": city,
+                "pincode": pincode
+            }, conversation_id)
     async def prepaid(self, awb, conversation_id):
         return await self._write(awb, "payment-mode", {"mode": "prepaid"}, conversation_id)
 
@@ -119,3 +140,47 @@ class TMS:
 
     async def opt_out(self, awb, conversation_id):
         return await self._write(awb, "opt-out", {}, conversation_id)
+
+    async def reattempt_verified(
+        self,
+        awb: str,
+        day: date,
+        slot: str,
+        conversation_id: str,
+        note: str = "",
+    ):
+        """
+        Schedule a reattempt and independently verify the shipment state.
+        An uncertain write is never reported as successful.
+        """
+        try:
+            await self.reattempt(
+                awb=awb,
+                day=day,
+                slot=slot,
+                conversation_id=conversation_id,
+                note=note,
+            )
+        except TMSUnavailable:
+            # The write may have landed despite a lost response.
+            pass
+
+        try:
+            shipment = await self.shipment(awb)
+        except (TMSUnavailable, TMSRejected) as exc:
+            raise TMSUnavailable(
+                "Reattempt outcome could not be independently verified"
+            ) from exc
+
+        next_attempt = shipment.get("next_attempt")
+
+        if (
+            isinstance(next_attempt, dict)
+            and next_attempt.get("date") == day.isoformat()
+            and next_attempt.get("slot") == slot
+        ):
+            return shipment
+
+        raise TMSUnavailable(
+            "TMS did not confirm the requested reattempt details"
+        )
