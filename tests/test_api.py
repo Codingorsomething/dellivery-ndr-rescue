@@ -469,3 +469,38 @@ def test_evaluation_start_returns_404_for_missing_ndr(client, monkeypatch):
     )
 
     assert response.status_code == 404
+def test_no_reply_sends_one_reminder_then_handoff(client, monkeypatch):
+    monkeypatch.setenv("EVAL_HOOKS", "1")
+
+    conversation_id = create_test_conversation(client, "NO-REPLY-TEST")
+
+    url = (
+        f"/api/eval/conversations/{conversation_id}"
+        "/no-reply-timeout"
+    )
+
+    first = client.post(url)
+    assert first.status_code == 200
+
+    first_data = first.json()
+    assert first_data["action"] == "SEND_REMINDER"
+    assert first_data["reminder_sent"] is True
+    assert len(first_data["messages"]) == 1
+    assert first_data["human_takeover"] is False
+
+    second = client.post(url)
+    assert second.status_code == 200
+
+    second_data = second.json()
+    assert second_data["action"] == "HUMAN_HANDOFF"
+    assert second_data["state"] == "HANDOFF"
+    assert second_data["messages"] == []
+    assert second_data["human_takeover"] is True
+    assert second_data["outcome"] == "NO_REPLY_HANDOFF"
+
+    third = client.post(url)
+    assert third.status_code == 200
+
+    third_data = third.json()
+    assert third_data["messages"] == []
+    assert third_data["human_takeover"] is True

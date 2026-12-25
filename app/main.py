@@ -572,3 +572,88 @@ async def send_evaluation_message(
     )
 
     return {"messages": messages}
+
+@app.post("/api/eval/conversations/{conversation_id}/no-reply-timeout")
+async def evaluation_no_reply_timeout(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+):
+    import os
+
+    from app.conversation import Action, Intent, State
+    from app.conversation_service import process_intent
+    from app.models import Conversation, Message, Shipment, ShipmentEvent, utc_now
+
+    if os.getenv("EVAL_HOOKS") != "1":
+        raise HTTPException(status_code=404, detail="Not found")
+
+    conversation = db.get(Conversation, conversation_id)
+
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    shipment = db.get(Shipment, conversation.awb)
+
+    # Never message a customer who has opted out.
+    if (
+        conversation.state == State.OPTED_OUT.value
+        or (shipment is not None and shipment.opted_out)
+    ):
+        conversation.state = State.OPTED_OUT.value
+        conversation.pending_action = None
+        conversation.pending_details = None
+        conversation.resolved_at = conversation.resolved_at or utc_now()
+        db.commit()
+
+        return {
+            "conversation_id": conversation_id,
+            "state": State.OPTED_OUT.value,
+            "action": Action.OPT_OUT.value,
+            "messages": [],
+            "human_takeover": conversation.human_takeover,
+        }
+
+    decision = process_intent(
+        db=db,
+        conversation_id=conversation_id,
+        intent=Intent.NO_REPLY,
+    )
+
+    messages = []
+
+    # First timeout: send the one permitted reminder.
+    if decision.action == Action.SEND_REMINDER and decision.reply:
+        db.add(
+            Message(
+                conversation_id=conversation_id,
+                direction="OUTBOUND",
+                text=decision.reply,
+            )
+        )
+        messages.append({"text": decision.reply})
+        db.commit()
+
+    # Second timeout: stop automated messaging and hand over to ops.
+    elif decision.action == Action.HUMAN_HANDOFF:
+        conversation.outcome = "NO_REPLY_HANDOFF"
+
+        db.add(
+            ShipmentEvent(
+                awb=conversation.awb,
+                event_type="HUMAN_HANDOFF",
+                detail="Customer did not respond after the one permitted reminder.",
+            )
+        )
+        db.commit()
+
+    db.refresh(conversation)
+
+    return {
+        "conversation_id": conversation_id,
+        "state": conversation.state,
+        "action": decision.action.value,
+        "messages": messages,
+        "reminder_sent": conversation.reminder_sent,
+        "human_takeover": conversation.human_takeover,
+        "outcome": conversation.outcome,
+    }
