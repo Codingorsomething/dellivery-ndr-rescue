@@ -71,9 +71,15 @@ class TMS:
                 last = repr(e)
             else:
                 if r.status_code == 429:
-                    wait = float(r.headers.get("Retry-After", wait))
+                   try:
+                       wait = max(0.0, float(r.headers.get("Retry-After", wait)))
+                   except (TypeError, ValueError):
+                       pass
                 elif r.status_code < 400:
-                    return r.json()
+                    try:
+                        return r.json()
+                    except ValueError:
+                        last = "Invalid JSON response"
                 elif r.status_code < 500:
                     raise TMSRejected(f"TMS rejected request with HTTP {r.status_code}")
                 else:

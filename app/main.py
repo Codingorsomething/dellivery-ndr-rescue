@@ -19,10 +19,12 @@ from app.conversation import Action, Intent, State
 from app.conversation_service import process_intent
 from app.action_executor import execute_confirmed_action
 from app.message_understanding import detect_intent, detect_language
+from app.llm_classifier import detect_intent_with_fallback
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment, ShipmentEvent
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
 from app.address_details import parse_address_details
+from app.execution_recovery import recover_interrupted_executions
 
 load_dotenv()
 
@@ -55,6 +57,15 @@ async def lifespan(app: FastAPI):
 
     app.state.tms = tms
     app.state.eval_sessions = EvaluationSessions()
+    with SessionLocal() as recovery_db:
+        recovered = recover_interrupted_executions(recovery_db)
+
+    if recovered:
+        logger.warning(
+            "Recovered %s interrupted TMS executions. "
+            "Manual TMS verification is required.",
+            recovered,
+        )
 
     if polling_enabled:
         interval = int(os.getenv("NDR_POLL_INTERVAL_SECONDS", "60"))
@@ -218,16 +229,21 @@ async def receive_customer_message(
         }
 
     language = detect_language(message_text)
-    intent = detect_intent(message_text)
 
     special_reply = None
     pending_details = None
 
-    # Address collection takes priority while an address update is pending.
+# Address collection takes priority while an address update is pending.
     pending_address = (
         conversation.state == State.AWAITING_DETAILS.value
         and conversation.pending_action == Action.UPDATE_ADDRESS.value
     )
+
+# Never send pending address messages to external LLM providers.
+    if pending_address:
+        intent = detect_intent(message_text)
+    else:
+       intent = await detect_intent_with_fallback(message_text)
 
     address_details = None
 
@@ -383,7 +399,7 @@ async def receive_customer_message(
         reply = special_reply + (reply or "")
 
     # A customer confirmation must trigger the real TMS write.
-    if decision.state == State.READY_FOR_WRITE:
+    if decision.action == Action.EXECUTE_CONFIRMED_ACTION:
         tms = get_request_tms(getattr(app.state, "tms", None))
 
         if tms is None:

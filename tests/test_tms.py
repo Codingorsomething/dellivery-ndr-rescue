@@ -268,3 +268,102 @@ def test_reattempt_verified_checks_independent_shipment_state():
         "/v1/shipments/A1/reattempt",
         "/v1/shipments/A1",
     ]
+def test_reattempt_verification_rejects_wrong_date_or_slot():
+    def handler(req):
+        if req.method == "POST":
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.Response(
+            200,
+            json={
+                "awb": "A1",
+                "status": "REATTEMPT_SCHEDULED",
+                "next_attempt": {
+                    "date": valid_dates()[0].isoformat(),
+                    "slot": "morning",
+                },
+            },
+        )
+
+    async def run():
+        tms = client(handler, "wrong-details-key")
+        requested_day = valid_dates()[0]
+
+        with pytest.raises(TMSUnavailable):
+            await tms.reattempt_verified(
+                "A1", requested_day, "evening", "conversation-1"
+            )
+
+    asyncio.run(run())
+
+
+def test_reattempt_verification_get_failure_fails_safely():
+    def handler(req):
+        if req.method == "POST":
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.Response(500, text="Server error")
+
+    async def run():
+        tms = client(handler, "verification-failure-key")
+
+        with pytest.raises(TMSUnavailable):
+            await tms.reattempt_verified(
+                "A1",
+                valid_dates()[0],
+                "evening",
+                "conversation-2",
+            )
+
+    asyncio.run(run())
+
+
+def test_repeated_identical_reattempt_uses_same_idempotency_key():
+    keys = []
+
+    def handler(req):
+        keys.append(req.headers["Idempotency-Key"])
+        return httpx.Response(200, json={"ok": True})
+
+    async def run():
+        tms = client(handler, "repeat-write-key")
+        day = valid_dates()[0]
+
+        await tms.reattempt("A1", day, "evening", "conversation-3")
+        await tms.reattempt("A1", day, "evening", "conversation-3")
+
+    asyncio.run(run())
+
+    assert len(keys) == 2
+    assert keys[0] == keys[1]
+def test_malformed_retry_after_fails_safely():
+    def handler(req):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "not-a-number"},
+        )
+
+    async def run():
+        tms = client(handler, "malformed-retry-key")
+
+        with pytest.raises(TMSUnavailable):
+            await tms.pincode("400013")
+
+    asyncio.run(run())
+
+
+def test_malformed_success_json_fails_safely():
+    def handler(req):
+        return httpx.Response(
+            200,
+            content=b"this is not valid json",
+            headers={"Content-Type": "application/json"},
+        )
+
+    async def run():
+        tms = client(handler, "malformed-json-key")
+
+        with pytest.raises(TMSUnavailable):
+            await tms.pincode("400013")
+
+    asyncio.run(run())

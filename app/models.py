@@ -107,6 +107,9 @@ class Conversation(Base):
     )
 
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    execution_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     shipment: Mapped["Shipment"] = relationship(back_populates="conversations")
 

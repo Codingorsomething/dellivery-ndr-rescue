@@ -13,6 +13,7 @@ def handoff(db, conversation, outcome, event_type, detail, message):
     conversation.human_takeover = True
     conversation.outcome = outcome
     conversation.resolved_at = utc_now()
+    conversation.execution_started_at = None
 
     db.add(
         ShipmentEvent(
@@ -36,6 +37,7 @@ def finish_success(db, conversation, shipment, outcome, event_type, detail, mess
     conversation.pending_action = None
     conversation.pending_details = None
     conversation.resolved_at = utc_now()
+    conversation.execution_started_at = None
 
     if shipment is not None:
         db.add(shipment)
@@ -64,16 +66,20 @@ async def execute_confirmed_action(
     conversation = (
         db.query(Conversation)
         .filter(Conversation.id == conversation_id)
-        .with_for_update()
         .one_or_none()
     )
 
     if conversation is None:
         raise ValueError("Conversation not found")
 
+    if conversation.state == State.EXECUTING.value:
+        return {
+            "status": "already_processing",
+            "message": "This action is already being processed.",
+        }
+
     if conversation.state != State.READY_FOR_WRITE.value:
         raise ValueError("Conversation is not ready for a TMS write")
-
     if not conversation.pending_action:
         raise ValueError("Unsupported confirmed action")
 
@@ -91,6 +97,34 @@ async def execute_confirmed_action(
 
     action = conversation.pending_action
 
+    claimed = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.state == State.READY_FOR_WRITE.value,
+        )
+        .update(
+            {
+                Conversation.state: State.EXECUTING.value,
+                Conversation.execution_started_at: utc_now(),
+            },
+            synchronize_session=False,
+        )
+    )
+
+    db.commit()
+
+    if claimed != 1:
+        return {
+            "status": "already_processing",
+            "message": "This action is already being processed.",
+        }
+
+    db.expire_all()
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).one()
+    shipment = db.get(Shipment, conversation.awb)
     # 1. Schedule a delivery reattempt.
     if action == Action.SCHEDULE_REATTEMPT.value:
         try:

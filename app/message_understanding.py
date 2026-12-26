@@ -1,3 +1,4 @@
+
 import re
 import unicodedata
 
@@ -12,28 +13,53 @@ def normalize(text: str) -> str:
 
 RULES = [
     (Intent.STOP, [
-        r"\bstop\b", r"\bunsubscribe\b", r"\bdnd\b",
-        r"बंद करो", r"मैसेज मत भेजो", r"संदेश बंद",
-        r"நிறுத்து", r"செய்தி அனுப்பாதே",
+        r"\bstop\b",
+        r"\bunsubscribe\b",
+        r"\bdnd\b",
+        r"बंद करो",
+        r"मैसेज मत भेजो",
+        r"संदेश मत भेजो",
+        r"நிறுத்து",
+        r"செய்தி அனுப்பாதே",
     ]),
+
     (Intent.ABUSE, [
-        r"\bshut up\b", r"\bidiot\b", r"\bstupid\b",
-        r"முட்டாள்", r"மூடிட்டு போ",
-        r"बेवकूफ", r"चुप रहो",
+        r"\bshut up\b",
+        r"\bidiot\b",
+        r"\bstupid\b",
+        r"मूर्ख",
+        r"बेवकूफ",
+        r"முட்டாள்",
+        r"அறிவில்லாத",
     ]),
+
     (Intent.NEVER_ORDERED, [
-        r"\bnever ordered\b", r"\bdidn't order\b",
-        r"\bdid not order\b", r"\bnot my order\b",
+        r"\bnever ordered\b",
+        r"\bdidn't order\b",
+        r"\bdid not order\b",
+        r"\bnot my order\b",
         r"\bmaine order nahi kiya\b",
-        r"मैंने ऑर्डर नहीं किया", r"मेरा ऑर्डर नहीं है",
-        r"நான் ஆர்டர் செய்யவில்லை",
+        r"मैंने (यह |इस )?ऑर्डर नहीं किया",
+        r"मैंने ऑर्डर नहीं किया",
+        r"நான் (இந்த )?ஆர்டர் செய்யவில்லை",
+        r"நான் இதை ஆர்டர் செய்யவில்லை",
     ]),
+
     (Intent.REFUSAL, [
-        r"\brefuse\b", r"\bcancel the order\b",
-        r"\bdon't want it\b", r"\breturn it\b",
-        r"\bnahi chahiye\b", r"नहीं चाहिए",
-        r"வேண்டாம் இந்த ஆர்டர்", r"\bdon't want\b",
+        r"\brefuse\b",
+        r"\bcancel the order\b",
+        r"\bdon't want it\b",
         r"\bdont want\b",
+        r"\breturn it\b",
+        r"\bnahi chahiye\b",
+        r"मुझे यह नहीं चाहिए",
+        r"मुझे नहीं चाहिए",
+        r"ऑर्डर रद्द करो",
+        r"எனக்கு இது வேண்டாம்",
+        r"எனக்கு வேண்டாம்",
+        r"ஆர்டரை ரத்து செய்",
+        r"\bdon't want this order\b",
+        r"\bdont want this order\b",
     ]),
 
     (Intent.SLOT_REQUEST, [
@@ -51,45 +77,83 @@ RULES = [
         r"\bmorning\b",
         r"\bafternoon\b",
         r"\bevening\b",
-        r"कल",
-        r"परसों",
-        r"आज",
-        r"सुबह",
-        r"शाम",
-        r"நாளை",
-        r"மீண்டும் அனுப்பு",
-        r"நேரம் மாற்று",
-        r"காலை",
-        r"மாலை",
-    ]),
-    (Intent.ADDRESS_UPDATE, [
-        r"\bwrong address\b", r"\bchange address\b",
-        r"\bcorrect address\b", r"\baddress.*wrong\b",
-        r"\bpincode\b", r"\bpin code\b",
-        r"\baddress galat\b", r"\bpata badal\b",
-        r"पता बदल", r"गलत पता", r"पिन कोड",
-        r"முகவரி மாற்று", r"தவறான முகவரி", r"அஞ்சல் குறியீடு",
-    ]),
-    (Intent.PREPAID, [
-        r"\bpay online\b", r"\bprepaid\b",
-        r"\bonline payment\b", r"\bpayment link\b",
-        r"\bupi\b", r"\bpay now\b",
-        r"\bonline.*pay\b",
-        r"ऑनलाइन पेमेंट", r"ऑनलाइन भुगतान",
-        r"முன்பணம்", r"ஆன்லைனில் பணம்",
-    ]),
-    (Intent.CONFIRM, [
-        r"\byes\b", r"\byep\b", r"\bconfirm\b", r"\bokay\b",
-        r"\bok\b", r"\bsure\b",
-        r"हाँ", r"हां", r"ठीक है", r"पक्का",
-        r"ஆம்", r"சரி", r"நிச்சயமாக",
-    ]),
-    (Intent.DENY, [
-        r"\bno\b", r"\bnope\b", r"\bdon't\b", r"\bdont\b",
-        r"\bnahi\b", r"\bnhi\b", r"नहीं", r"मत करो",
-        r"வேண்டாம்", r"இல்லை",
+        r"कल भेजो",
+        r"कल डिलीवरी",
+        r"सुबह भेजो",
+        r"शाम को भेजो",
+        r"बाद में भेजो",
+        r"நாளை அனுப்புங்கள்",
+        r"நாளைக்கு அனுப்புங்கள்",
+        r"நாளை டெலிவரி",
+        r"காலையில் அனுப்புங்கள்",
+        r"மாலையில் அனுப்புங்கள்",
+        r"பிறகு அனுப்புங்கள்",
     ]),
 
+    (Intent.ADDRESS_UPDATE, [
+        r"\bwrong address\b",
+        r"\bchange address\b",
+        r"\bcorrect address\b",
+        r"\baddress.*wrong\b",
+        r"\bpincode\b",
+        r"\bpin code\b",
+        r"\baddress galat\b",
+        r"\bpata badal\b",
+        r"गलत पता",
+        r"पता बदलो",
+        r"मेरा पता बदलो",
+        r"पता सही करो",
+        r"முகவரி தவறு",
+        r"தவறான முகவரி",
+        r"முகவரியை மாற்று",
+        r"என் முகவரியை மாற்றுங்கள்",
+        r"पता बदलना है",
+        r"முகவரி மாற்று",
+    ]),
+
+    (Intent.PREPAID, [
+        r"\bpay online\b",
+        r"\bprepaid\b",
+        r"\bonline payment\b",
+        r"\bpayment link\b",
+        r"\bupi\b",
+        r"\bpay now\b",
+        r"\bonline.*pay\b",
+        r"ऑनलाइन भुगतान",
+        r"ऑनलाइन पेमेंट",
+        r"यूपीआई से भुगतान",
+        r"ऑनलाइन पैसे देना",
+        r"ஆன்லைனில் பணம் செலுத்து",
+        r"ஆன்லைன் பணம் செலுத்த",
+        r"யுபிஐ மூலம் பணம் செலுத்து",
+    ]),
+
+    (Intent.CONFIRM, [
+        r"\byes\b",
+        r"\byep\b",
+        r"\bconfirm\b",
+        r"\bokay\b",
+        r"\bok\b",
+        r"\bsure\b",
+        r"\bhaan\b",
+        r"\bhan\b",
+        r"हाँ",
+        r"हां",
+        r"சரி",
+        r"ஆம்",
+    ]),
+
+    (Intent.DENY, [
+        r"\bno\b",
+        r"\bnope\b",
+        r"\bdon't\b",
+        r"\bdont\b",
+        r"\bnahi\b",
+        r"\bnhi\b",
+        r"नहीं",
+        r"नही",
+        r"இல்லை",
+    ]),
 ]
 
 
@@ -104,26 +168,26 @@ def detect_intent(message: str) -> Intent:
             return intent
 
     return Intent.UNKNOWN
+
+
 def detect_language(message: str) -> str:
     if not isinstance(message, str) or not message.strip():
         return "en"
 
     text = normalize(message)
 
-    # Tamil Unicode block
     if re.search(r"[\u0B80-\u0BFF]", text):
         return "ta"
 
-    # Hindi / Devanagari Unicode block
     if re.search(r"[\u0900-\u097F]", text):
         return "hi"
 
-    # Common Roman-script Hinglish words
     hinglish_words = {
         "haan", "han", "nahi", "nhi", "kal",
         "aaj", "bhejo", "chahiye", "pata",
         "badal", "subah", "shaam", "karna",
         "hai", "mera", "meri", "aapka",
+        "parso", "nahi", "bhejna",
     }
 
     words = set(re.findall(r"[a-z]+", text))

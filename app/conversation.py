@@ -7,6 +7,7 @@ class State(StrEnum):
     AWAITING_DETAILS = "AWAITING_DETAILS"
     AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION"
     READY_FOR_WRITE = "READY_FOR_WRITE"
+    EXECUTING = "EXECUTING"
     HANDOFF = "HANDOFF"
     RESOLVED = "RESOLVED"
     OPTED_OUT = "OPTED_OUT"
@@ -75,8 +76,10 @@ def decide(
         return Decision(State.OPTED_OUT, Action.NONE, None)
 
     # Resolved and handed-off conversations are terminal states.
-    if state in (State.RESOLVED, State.HANDOFF):
-        return Decision(state, Action.NONE, None)
+    # Resolved, handed-off and already-confirmed conversations
+# must not start another action or change state.
+    if state in (State.RESOLVED, State.HANDOFF, State.READY_FOR_WRITE, State.EXECUTING):
+        return Decision(state, Action.NONE, None, pending_action)
 
     # Abuse: politely close the conversation.
     if intent == Intent.ABUSE:

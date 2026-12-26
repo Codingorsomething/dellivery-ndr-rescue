@@ -247,6 +247,31 @@ def test_executor_rejects_unconfirmed_conversation(db):
         )
 
     assert tms.calls == []
+def test_executor_does_not_repeat_action_when_already_executing(db):
+    conversation = create_ready_conversation(
+        db,
+        Action.SCHEDULE_REATTEMPT,
+        {
+            "date": "2026-12-26",
+            "slot": "evening",
+        },
+    )
+
+    conversation.state = State.EXECUTING.value
+    db.commit()
+
+    tms = FakeTMS()
+
+    result = asyncio.run(
+        execute_confirmed_action(
+            db=db,
+            conversation_id=conversation.id,
+            tms=tms,
+        )
+    )
+
+    assert result["status"] == "already_processing"
+    assert tms.calls == []
 
 
 def test_executor_rejects_unsupported_action(db):
@@ -262,3 +287,273 @@ def test_executor_rejects_unsupported_action(db):
         )
 
     assert tms.calls == []
+
+
+from app.tms import TMSRejected, TMSUnavailable
+
+
+@pytest.mark.parametrize(
+    "action,details,method",
+    [
+        (
+            Action.SCHEDULE_REATTEMPT,
+            {"date": "2026-12-26", "slot": "evening"},
+            "reattempt_verified",
+        ),
+        (
+            Action.UPDATE_ADDRESS,
+            {
+                "line1": "12 Test Street",
+                "landmark": "Near Test Park",
+                "city": "Bengaluru",
+                "pincode": "560001",
+            },
+            "address",
+        ),
+        (Action.CONFIRM_PREPAID, None, "prepaid"),
+        (Action.CONFIRM_RTO, None, "rto"),
+    ],
+)
+def test_tms_rejection_triggers_human_handoff(db, action, details, method):
+    conversation = create_ready_conversation(db, action, details)
+
+    class RejectingTMS(FakeTMS):
+        async def reattempt_verified(self, *args, **kwargs):
+            raise TMSRejected("Rejected")
+
+        async def address(self, *args, **kwargs):
+            raise TMSRejected("Rejected")
+
+        async def prepaid(self, *args, **kwargs):
+            raise TMSRejected("Rejected")
+
+        async def rto(self, *args, **kwargs):
+            raise TMSRejected("Rejected")
+
+    tms = RejectingTMS()
+
+    result = asyncio.run(
+        execute_confirmed_action(db, conversation.id, tms)
+    )
+
+    db.expire_all()
+    saved = db.get(Conversation, conversation.id)
+
+    assert result["status"] == "human_handoff"
+    assert saved.state == State.HANDOFF.value
+    assert saved.human_takeover is True
+    assert saved.outcome.endswith("REJECTED") or saved.outcome == "WRITE_REJECTED"
+@pytest.mark.parametrize(
+    "action,details",
+    [
+        (
+            Action.SCHEDULE_REATTEMPT,
+            {"date": "2026-12-26", "slot": "evening"},
+        ),
+        (
+            Action.UPDATE_ADDRESS,
+            {
+                "line1": "12 Test Street",
+                "landmark": "Near Test Park",
+                "city": "Bengaluru",
+                "pincode": "560001",
+            },
+        ),
+        (Action.CONFIRM_PREPAID, None),
+        (Action.CONFIRM_RTO, None),
+    ],
+)
+def test_unverified_tms_write_triggers_human_handoff(db, action, details):
+    conversation = create_ready_conversation(db, action, details)
+
+    class UnverifiedTMS(FakeTMS):
+        async def reattempt_verified(self, *args, **kwargs):
+            raise TMSUnavailable("Could not verify reattempt")
+
+        async def shipment(self, awb):
+            self.calls.append(("shipment", awb))
+            return {
+                "awb": awb,
+                "status": "NDR",
+                "payment_mode": "COD",
+                "address": {
+                    "line1": "Wrong Address",
+                    "landmark": "Wrong Landmark",
+                    "city": "Wrong City",
+                    "pincode": "000000",
+                },
+            }
+
+    tms = UnverifiedTMS()
+
+    result = asyncio.run(
+        execute_confirmed_action(db, conversation.id, tms)
+    )
+
+    db.expire_all()
+    saved = db.get(Conversation, conversation.id)
+
+    assert result["status"] == "human_handoff"
+    assert saved.state == State.HANDOFF.value
+    assert saved.human_takeover is True
+@pytest.mark.parametrize(
+    "action,details",
+    [
+        (
+            Action.UPDATE_ADDRESS,
+            {
+                "line1": "12 Test Street",
+                "landmark": "Near Test Park",
+                "city": "Bengaluru",
+                "pincode": "560001",
+            },
+        ),
+        (Action.CONFIRM_PREPAID, None),
+        (Action.CONFIRM_RTO, None),
+    ],
+)
+def test_failed_verification_lookup_triggers_handoff(db, action, details):
+    conversation = create_ready_conversation(db, action, details)
+
+    class FailedVerificationTMS(FakeTMS):
+        async def shipment(self, awb):
+            self.calls.append(("shipment", awb))
+            raise TMSUnavailable("Verification lookup failed")
+
+    tms = FailedVerificationTMS()
+
+    result = asyncio.run(
+        execute_confirmed_action(db, conversation.id, tms)
+    )
+
+    db.expire_all()
+    saved = db.get(Conversation, conversation.id)
+
+    assert result["status"] == "human_handoff"
+    assert saved.state == State.HANDOFF.value
+    assert saved.human_takeover is True
+    assert saved.outcome.endswith("UNVERIFIED")
+@pytest.mark.parametrize(
+    "action,details",
+    [
+        (
+            Action.UPDATE_ADDRESS,
+            {
+                "line1": "12 Test Street",
+                "landmark": "Near Test Park",
+                "city": "Bengaluru",
+                "pincode": "560001",
+            },
+        ),
+        (Action.CONFIRM_PREPAID, None),
+        (Action.CONFIRM_RTO, None),
+    ],
+)
+def test_tms_verification_mismatch_triggers_handoff(db, action, details):
+    conversation = create_ready_conversation(db, action, details)
+
+    class MismatchedTMS(FakeTMS):
+        async def shipment(self, awb):
+            self.calls.append(("shipment", awb))
+
+            return {
+                "awb": awb,
+                "status": "NDR",
+                "payment_mode": "COD",
+                "address": {
+                    "line1": "Wrong Address",
+                    "landmark": "Wrong Landmark",
+                    "city": "Wrong City",
+                    "pincode": "000000",
+                },
+            }
+
+    tms = MismatchedTMS()
+
+    result = asyncio.run(
+        execute_confirmed_action(db, conversation.id, tms)
+    )
+
+    db.expire_all()
+    saved = db.get(Conversation, conversation.id)
+
+    assert result["status"] == "human_handoff"
+    assert saved.state == State.HANDOFF.value
+    assert saved.human_takeover is True
+    assert saved.outcome.endswith("UNVERIFIED")
+def test_concurrent_executor_calls_only_execute_once(tmp_path):
+    db_path = tmp_path / "concurrency.db"
+    engine = create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+
+    with Session() as setup_db:
+        conversation = create_ready_conversation(
+            setup_db,
+            Action.SCHEDULE_REATTEMPT,
+            {
+                "date": "2026-12-28",
+                "slot": "morning",
+            },
+        )
+        conversation_id = conversation.id
+
+    async def run_test():
+        import asyncio
+
+        entered_tms = asyncio.Event()
+        release_tms = asyncio.Event()
+
+        class BlockingTMS(FakeTMS):
+            async def reattempt_verified(
+                self, awb, day, slot, conversation_id, note=""
+            ):
+                self.calls.append(("reattempt", awb, day, slot))
+                entered_tms.set()
+                await release_tms.wait()
+                return {
+                    "status": "REATTEMPT_SCHEDULED",
+                    "next_attempt": {
+                        "date": day.isoformat(),
+                        "slot": slot,
+                    },
+                }
+
+        tms = BlockingTMS()
+
+        async def first_execution():
+            with Session() as session:
+                return await execute_confirmed_action(
+                    session, conversation_id, tms
+                )
+
+        first_task = asyncio.create_task(first_execution())
+
+        await asyncio.wait_for(entered_tms.wait(), timeout=5)
+        with Session() as check_session:
+            executing = check_session.get(Conversation, conversation_id)
+            assert executing.state == State.EXECUTING.value
+            assert executing.execution_started_at is not None
+
+        with Session() as second_session:
+            second_result = await execute_confirmed_action(
+                second_session, conversation_id, tms
+            )
+
+        assert second_result["status"] == "already_processing"
+        assert len(tms.calls) == 1
+
+        release_tms.set()
+        first_result = await first_task
+
+        assert first_result["status"] == "success"
+        assert len(tms.calls) == 1
+
+    try:
+        asyncio.run(run_test())
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
