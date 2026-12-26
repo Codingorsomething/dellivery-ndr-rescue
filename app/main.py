@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,7 @@ from app.conversation_service import process_intent
 from app.action_executor import execute_confirmed_action
 from app.message_understanding import detect_intent, detect_language
 from app.delivery_details import parse_delivery_request
-from app.models import Conversation, Message, Shipment
+from app.models import Conversation, Message, Shipment, ShipmentEvent
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
 from app.address_details import parse_address_details
 
@@ -94,6 +95,13 @@ app = FastAPI(
     title="Dellivery NDR Rescue",
     version="1.0.0",
     lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type","X-Ops-Key"],
 )
 
 
@@ -656,4 +664,229 @@ async def evaluation_no_reply_timeout(
         "reminder_sent": conversation.reminder_sent,
         "human_takeover": conversation.human_takeover,
         "outcome": conversation.outcome,
+    }
+
+@app.post("/api/customer/conversations")
+async def start_customer_conversation(
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    from app.ingestion import ingest_ndr_record
+    from app.models import Message
+    from app.tms import TMSUnavailable, TMSRejected
+
+    awb = str(payload.get("awb", "")).strip().upper()
+    pincode = str(payload.get("pincode", "")).strip()
+
+    if not awb or len(pincode) != 6 or not pincode.isdigit():
+        raise HTTPException(status_code=422, detail="Valid AWB and 6-digit pincode are required")
+
+    tms = get_request_tms(getattr(app.state, "tms", None))
+
+    if tms is None:
+        raise HTTPException(status_code=503, detail="Delivery support is temporarily unavailable")
+
+    try:
+        shipment = await tms.shipment(awb)
+
+        address = shipment.get("address") or {}
+        actual_pincode = str(address.get("pincode", "")).strip()
+
+        if not actual_pincode or actual_pincode != pincode:
+            raise HTTPException(status_code=404, detail="We couldn't verify this delivery. Please check your details.")
+
+        ndr_response = await tms.ndr(awb)
+        records = ndr_response.get("data", [])
+
+        if not isinstance(records, list) or not records:
+            raise HTTPException(status_code=404, detail="No open delivery issue was found for this AWB.")
+
+        record = next(
+            (
+                item for item in records
+                if str(item.get("awb", "")).strip().upper() == awb
+            ),
+            None,
+        )
+
+        if record is None:
+            raise HTTPException(status_code=404, detail="No matching delivery issue was found.")
+
+        event, conversation, created = ingest_ndr_record(db, record)
+
+        existing_messages = (
+            db.query(Message)
+            .filter(Message.conversation_id == conversation.id)
+            .count()
+        )
+
+        greeting = (
+            "Hi! Welcome to Dellivery delivery support. "
+            "I'm here to help you get your delivery back on track. "
+            "Would you like to reschedule, correct your address, "
+            "or switch to online payment?"
+        )
+
+        if existing_messages == 0:
+            db.add(
+                Message(
+                    conversation_id=conversation.id,
+                    direction="OUTBOUND",
+                    text=greeting,
+                )
+            )
+            db.commit()
+
+        return {
+            "conversation_id": conversation.id,
+            "state": conversation.state,
+            "messages": [
+                {"text": greeting}
+            ] if existing_messages == 0 else [],
+        }
+
+    except HTTPException:
+        raise
+    except (TMSUnavailable, TMSRejected):
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="We couldn't reach the delivery system. Please try again shortly.",
+        )
+
+def verify_ops_key(x_ops_key: str | None = Header(default=None)):
+    expected = os.getenv("OPS_API_KEY")
+
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Operations API is not configured",
+        )
+
+    if not x_ops_key or not hmac.compare_digest(x_ops_key, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.get("/api/ops/dashboard")
+def get_ops_dashboard(
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    total = db.query(Conversation).count()
+
+    open_cases = db.query(Conversation).filter(
+        Conversation.state == State.OPEN.value
+    ).count()
+
+    unresolved = db.query(Conversation).filter(
+        Conversation.state.notin_([
+            State.RESOLVED.value,
+            State.HANDOFF.value,
+            State.OPTED_OUT.value,
+        ])
+    ).count()
+
+    handoffs = db.query(Conversation).filter(
+        Conversation.human_takeover.is_(True)
+    ).count()
+
+    rescued = db.query(Conversation).filter(
+        Conversation.outcome.in_([
+            "REATTEMPT_SCHEDULED",
+            "ADDRESS_UPDATED",
+            "PREPAID_PENDING",
+        ])
+    ).count()
+
+    rto = db.query(Conversation).filter(
+        Conversation.outcome == "RTO_CONFIRMED"
+    ).count()
+
+    return {
+        "total_conversations": total,
+        "open_cases": open_cases,
+        "unresolved_cases": unresolved,
+        "human_handoffs": handoffs,
+        "rescued_shipments": rescued,
+        "confirmed_rto": rto,
+    }
+
+
+@app.get("/api/ops/conversations")
+def get_ops_conversations(
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    conversations = (
+        db.query(Conversation)
+        .order_by(Conversation.started_at.desc())
+        .limit(100)
+        .all()
+    )
+
+    return {
+        "conversations": [
+            {
+                "id": conversation.id,
+                "awb": conversation.awb,
+                "brand": conversation.shipment.brand,
+                "language": conversation.language,
+                "state": conversation.state,
+                "outcome": conversation.outcome,
+                "human_takeover": conversation.human_takeover,
+                "pending_action": conversation.pending_action,
+                "started_at": conversation.started_at.isoformat(),
+                "resolved_at": (
+                    conversation.resolved_at.isoformat()
+                    if conversation.resolved_at else None
+                ),
+            }
+            for conversation in conversations
+        ]
+    }
+
+
+@app.post("/api/ops/conversations/{conversation_id}/takeover")
+def takeover_conversation(
+    conversation_id: str,
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).with_for_update().one_or_none()
+
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    if conversation.state == State.RESOLVED.value:
+        raise HTTPException(
+            status_code=409,
+            detail="Resolved conversations cannot be taken over",
+        )
+
+    if conversation.human_takeover:
+        return {
+            "status": "already_taken_over",
+            "conversation_id": conversation.id,
+        }
+
+    conversation.human_takeover = True
+    conversation.state = State.HANDOFF.value
+    conversation.outcome = "OPS_TAKEOVER"
+
+    db.add(
+        ShipmentEvent(
+            awb=conversation.awb,
+            event_type="HUMAN_HANDOFF",
+            detail="Operations team manually took over the conversation",
+        )
+    )
+
+    db.commit()
+
+    return {
+        "status": "success",
+        "conversation_id": conversation.id,
+        "state": conversation.state,
     }

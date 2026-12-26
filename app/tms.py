@@ -76,7 +76,8 @@ class TMS:
                     return r.json()
                 elif r.status_code < 500:
                     raise TMSRejected(f"TMS rejected request with HTTP {r.status_code}")
-                last = f"HTTP {r.status_code}"
+                else:
+                    last = f"HTTP {r.status_code}"
             if attempt < self.max_tries - 1:
                 await asyncio.sleep(wait)
         raise TMSUnavailable(f"{method} {path}: {last}")
@@ -154,7 +155,7 @@ class TMS:
         An uncertain write is never reported as successful.
         """
         try:
-            await self.reattempt(
+            write_result = await self.reattempt(
                 awb=awb,
                 day=day,
                 slot=slot,

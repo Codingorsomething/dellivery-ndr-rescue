@@ -115,7 +115,7 @@ async def execute_confirmed_action(
                 "TMS rejected the requested delivery reattempt",
                 "We couldn't schedule that delivery automatically. Our operations team will help.",
             )
-        except TMSUnavailable:
+        except TMSUnavailable as exc:
             return handoff(
                 db, conversation,
                 "WRITE_UNVERIFIED",

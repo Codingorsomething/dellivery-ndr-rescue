@@ -6,3 +6,12 @@ probe_out/
 .pytest_cache/
 *.pyc
 *.pyo
+
+# Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env.local
+
+# Build and test artifacts
+frontend/coverage/
