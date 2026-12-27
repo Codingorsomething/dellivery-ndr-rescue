@@ -20,13 +20,19 @@ REASONS = {
         "आपने बाद में डिलीवरी माँगी थी। कौन सा दिन और समय ठीक है?",
         "பிறகு டெலிவரி கேட்டீர்கள். எந்த நாள், நேரம் வசதி?"),
 }
+FORMAL = ("Dear customer, ", "Aadarniya grahak, ", "आदरणीय ग्राहक, ", "அன்புள்ள வாடிக்கையாளரே, ")
 LANGS = {"en": 0, "hinglish": 1, "hi": 2, "ta": 3}
 HELLO = ("Hello, ", "Namaste, ", "नमस्ते, ", "வணக்கம், ")
 
 
-def greeting_for(reason, language):
+def greeting_for(reason, language, settings=None):
+    settings = settings or {}
+    allowed = settings.get("languages")
+    if allowed and language and language not in allowed:
+        language = allowed[0]
     texts = REASONS.get(reason, REASONS["CUSTOMER_NOT_REACHABLE"])
     if language in LANGS:
         i = LANGS[language]
-        return HELLO[i] + texts[i]
+        hello = FORMAL[i] if settings.get("tone") == "formal" else HELLO[i]
+        return hello + texts[i]
     return HELLO[0] + texts[0] + " / " + texts[1]

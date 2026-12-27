@@ -6,6 +6,8 @@ import re
 
 import httpx
 
+from app.costs import record_llm_call
+
 from app.conversation import Intent
 from app.message_understanding import detect_intent, detect_language
 from app.privacy import redact_pii
@@ -112,6 +114,7 @@ async def classify_with_gemini(message: str) -> Intent:
         },
     }
 
+    record_llm_call("gemini")
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(
             url,
@@ -142,6 +145,7 @@ async def classify_with_groq(message: str) -> Intent:
         "response_format": {"type": "json_object"},
     }
 
+    record_llm_call("groq")
     async with httpx.AsyncClient(timeout=8.0) as client:
         response = await client.post(
             "https://api.groq.com/openai/v1/chat/completions",

@@ -1,0 +1,4 @@
+{
+  "default": {"tone": "friendly", "allowed_actions": ["reattempt", "address", "prepaid", "rto"], "languages": ["en", "hinglish", "hi", "ta"]},
+  "brands": {}
+}

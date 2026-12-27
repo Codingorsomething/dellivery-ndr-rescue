@@ -25,6 +25,9 @@ from app.llm_classifier import detect_intent_with_fallback
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment, ShipmentEvent
 from app.greetings import greeting_for
+from app.brand_config import brand_settings, is_allowed
+from app.costs import RESCUED, cost_report, llm_calls
+from app.action_executor import handoff
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
 from app.address_details import parse_address_details, parse_free_address
 from app.execution_recovery import recover_interrupted_executions
@@ -246,7 +249,14 @@ async def receive_customer_message(
     if pending_address:
         intent = detect_intent(message_text)
     else:
-       intent = await detect_intent_with_fallback(message_text)
+       calls = []
+       token = llm_calls.set(calls)
+       try:
+           intent = await detect_intent_with_fallback(message_text)
+       finally:
+           llm_calls.reset(token)
+       for provider in calls:
+           db.add(ShipmentEvent(awb=conversation.awb, event_type="LLM_CALL", detail=provider))
 
     override_reply = None
     typed = parse_address_details(message_text)
@@ -341,6 +351,18 @@ async def receive_customer_message(
 
         elif parsed.reason == "invalid_date":
             special_reply = "That date doesn't look valid. Please try again."
+
+    shipment_row = db.get(Shipment, conversation.awb)
+    brand = shipment_row.brand if shipment_row else None
+    if conversation.state not in (State.RESOLVED.value, State.HANDOFF.value, State.OPTED_OUT.value) and not is_allowed(brand, intent):
+        result = handoff(db, conversation, "ACTION_NOT_ALLOWED", "HUMAN_HANDOFF",
+                         "Request not enabled for this brand",
+                         "Our team will help you with this request.")
+        db.add(Message(conversation_id=conversation_id, direction="OUTBOUND", text=result["message"]))
+        db.commit()
+        return {"conversation_id": conversation_id, "intent": intent.value, "state": conversation.state,
+                "action": Action.HUMAN_HANDOFF.value, "reply": result["message"],
+                "pending_action": None, "outcome": result["outcome"]}
 
     try:
         decision = process_intent(
@@ -514,6 +536,7 @@ async def start_evaluation_conversation(
             greeting = greeting_for(
                 record.get("reason_code") or record.get("failure_reason"),
                 (record.get("customer") or {}).get("preferred_language"),
+                brand_settings(db.get(Shipment, conversation.awb).brand),
             )
 
             db.add(
@@ -825,6 +848,19 @@ def get_ops_dashboard(
         "rescued_shipments": rescued,
         "confirmed_rto": rto,
     }
+
+
+@app.get("/api/ops/costs")
+def get_ops_costs(
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    return cost_report(
+        calls=db.query(ShipmentEvent).filter(ShipmentEvent.event_type == "LLM_CALL").count(),
+        outbound=db.query(Message).filter(Message.direction == "OUTBOUND").count(),
+        handoffs=db.query(Conversation).filter(Conversation.human_takeover.is_(True)).count(),
+        rescued=db.query(Conversation).filter(Conversation.outcome.in_(RESCUED)).count(),
+    )
 
 
 @app.get("/api/ops/conversations")
