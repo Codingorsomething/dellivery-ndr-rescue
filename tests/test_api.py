@@ -193,7 +193,7 @@ def test_customer_message_saves_exact_delivery_details(client, monkeypatch):
     assert data["action"] == "VALIDATE_AND_CONFIRM"
     assert data["pending_action"] == "SCHEDULE_REATTEMPT"
     assert "26 December 2026" in data["reply"]
-    assert "evening" in data["reply"]
+    assert "shaam" in data["reply"]
 
 
 def test_sunday_request_offers_monday(client, monkeypatch):
@@ -217,9 +217,9 @@ def test_sunday_request_offers_monday(client, monkeypatch):
     data = response.json()
 
     assert data["state"] == "AWAITING_CONFIRMATION"
-    assert "Sunday delivery isn't available" in data["reply"]
+    assert "Sunday ko delivery nahi hoti" in data["reply"]
     assert "28 December 2026" in data["reply"]
-    assert "morning" in data["reply"]
+    assert "subah" in data["reply"]
 
 
 def test_missing_slot_asks_customer_to_choose(client, monkeypatch):
@@ -306,7 +306,7 @@ def test_customer_confirmation_executes_action(client, monkeypatch):
     assert data["outcome"] == "REATTEMPT_SCHEDULED"
     assert len(executed) == 1
     assert executed[0] == conversation_id
-    assert "scheduled" in data["reply"].lower()
+    assert "book ho gayi" in data["reply"]
 from app.tms import TMSUnavailable
 
 

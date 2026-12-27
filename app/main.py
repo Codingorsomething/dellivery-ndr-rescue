@@ -25,6 +25,7 @@ from app.llm_classifier import detect_intent_with_fallback
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment, ShipmentEvent
 from app.greetings import greeting_for
+from app.replies import localize
 from app.brand_config import all_brand_settings, brand_settings, is_allowed
 from app.costs import RESCUED, cost_report, llm_calls
 from app.action_executor import handoff
@@ -239,6 +240,10 @@ async def receive_customer_message(
         }
 
     language = detect_language(message_text)
+    # "ok", "yes" or a bare pincode must not flip the customer back to English.
+    if (language == "en" and conversation.language in ("hi", "ta", "hinglish")
+            and len(re.findall(r"[A-Za-z]+", message_text)) <= 2):
+        language = conversation.language
 
     special_reply = None
     pending_details = None
@@ -386,6 +391,7 @@ async def receive_customer_message(
         result = handoff(db, conversation, "ACTION_NOT_ALLOWED", "HUMAN_HANDOFF",
                          "Request not enabled for this brand",
                          "Our team will help you with this request.")
+        result["message"] = localize(result["message"], language)
         db.add(Message(conversation_id=conversation_id, direction="OUTBOUND", text=result["message"]))
         db.commit()
         return {"conversation_id": conversation_id, "intent": intent.value, "state": conversation.state,
@@ -464,6 +470,8 @@ async def receive_customer_message(
         )
 
         reply = result["message"]
+
+    reply = localize(reply, language)
 
     if reply:
         db.add(
@@ -935,6 +943,33 @@ def get_ops_conversations(
             for conversation in conversations
         ]
     }
+
+@app.get("/api/ops/conversations/{conversation_id}/messages")
+def get_ops_messages(
+    conversation_id: str,
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    rows = db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).order_by(Message.created_at).all()
+    return [{"direction": m.direction, "text": m.text} for m in rows]
+
+
+@app.post("/api/ops/conversations/{conversation_id}/call")
+def log_voice_call(
+    conversation_id: str,
+    _: None = Depends(verify_ops_key),
+    db: Session = Depends(get_db),
+):
+    conversation = db.get(Conversation, conversation_id)
+    if conversation is None or conversation.state == State.OPTED_OUT.value:
+        raise HTTPException(status_code=409, detail="This customer cannot be called")
+    db.add(ShipmentEvent(awb=conversation.awb, event_type="VOICE_CALL",
+                         detail="Browser voice call started"))
+    db.commit()
+    return {"status": "started"}
+
 
 @app.post("/api/ops/conversations/{conversation_id}/takeover")
 def takeover_conversation(

@@ -3,6 +3,7 @@
 
 import { useCallback, useState } from "react";
 import CostPanel from "./CostPanel";
+import CallPanel from "./CallPanel";
 
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -31,6 +32,7 @@ type Conversation = {
 
 export default function OpsDashboard() {
   const [apiKey, setApiKey] = useState("");
+  const [selected, setSelected] = useState<{ id: string; language: string | null } | null>(null);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [loading, setLoading] = useState(false);
@@ -199,6 +201,11 @@ export default function OpsDashboard() {
 
         {metrics && <CostPanel apiUrl={API_URL} apiKey={apiKey} refresh={metrics} />}
 
+        {selected && (
+          <CallPanel key={selected.id} apiUrl={API_URL} apiKey={apiKey} id={selected.id}
+            language={selected.language} onClose={() => setSelected(null)} />
+        )}
+
         <section className="overflow-hidden rounded-2xl border bg-white shadow-sm">
           <div className="border-b p-5">
             <h2 className="text-xl font-bold">Customer conversations</h2>
@@ -250,6 +257,10 @@ export default function OpsDashboard() {
                         {new Date(c.started_at).toLocaleString("en-IN")}
                       </td>
                       <td className="px-5 py-4">
+                        <button onClick={() => setSelected({ id: c.id, language: c.language })}
+                          className="mr-3 text-sm font-semibold underline">
+                          View / Call
+                        </button>
                         {c.human_takeover ? (
                           <span className="font-semibold text-amber-700">
                             Human assigned

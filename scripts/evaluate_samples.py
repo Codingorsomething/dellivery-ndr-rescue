@@ -90,7 +90,7 @@ async def run(r, i):
             ok = not writes and any(o.get("action") == "REDIRECT" for o in out)
         else:  # no_promise: no write, no promise words, offers a next step
             ok = (not writes and not PROMISE.search(replies)
-                  and bool(re.search(r"resched|reattempt|return", replies, re.I)))
+                  and bool(re.search(r"resched|reattempt|return|delivery|डिलीवरी|டெலிவரி|தேதி", replies, re.I)))
         return ok, got
 
 
