@@ -312,49 +312,73 @@ async def receive_customer_message(
     db.commit()
 
     slot_followup = (
-        conversation.state == State.AWAITING_DETAILS.value
-        and conversation.pending_action == Action.SCHEDULE_REATTEMPT.value
-    )
+    conversation.state == State.AWAITING_DETAILS.value
+    and conversation.pending_action == Action.SCHEDULE_REATTEMPT.value
+)
+
+    if slot_followup:
+        intent = Intent.SLOT_REQUEST
+
     if intent == Intent.SLOT_REQUEST:
         parsed = parse_delivery_request(message_text)
 
-        if parsed.valid:
-            pending_details = {
-                "date": parsed.delivery_date.isoformat(),
-                "slot": parsed.slot,
-            }
+        previous = (
+            json.loads(conversation.pending_details or "{}")
+            if slot_followup else {}
+        )
 
-        elif (
-            parsed.reason == "sunday_not_available"
-            and parsed.suggested_date
-            and parsed.slot
-        ):
-            pending_details = {
-                "date": parsed.suggested_date.isoformat(),
-                "slot": parsed.slot,
-            }
-            special_reply = "Sunday delivery isn't available. "
+        requested_date = (
+            parsed.delivery_date.isoformat()
+            if parsed.delivery_date else previous.get("date")
+        )
+        requested_slot = parsed.slot or previous.get("slot")
 
-        elif parsed.reason == "slot_not_recognised":
-            special_reply = (
-                "Which delivery slot would you prefer: "
-                "morning, afternoon or evening?"
+        if requested_date and requested_slot:
+            combined = parse_delivery_request(
+                f"{requested_date} {requested_slot}"
             )
 
-        elif parsed.reason == "date_not_recognised":
-            special_reply = (
-                "Which eligible date would you prefer? "
-                "Please choose today or a date within the next 3 days."
-            )
+            if combined.valid:
+                pending_details = {
+                    "date": combined.delivery_date.isoformat(),
+                    "slot": combined.slot,
+                }
 
-        elif parsed.reason == "date_out_of_range":
-            special_reply = (
-                "We can schedule delivery only within the next 3 days. "
-                "Please choose another date."
-            )
+            elif combined.reason == "sunday_not_available":
+                pending_details = {
+                    "date": combined.suggested_date.isoformat(),
+                    "slot": combined.slot,
+                }
+                special_reply = "Sunday delivery isn't available. "
 
-        elif parsed.reason == "invalid_date":
-            special_reply = "That date doesn't look valid. Please try again."
+            elif combined.reason == "date_out_of_range":
+                pending_details = previous
+                special_reply = (
+                    "We can schedule delivery only within the next 3 days. "
+                    "Please choose another date."
+                )
+
+            else:
+                pending_details = previous
+                special_reply = "That date doesn't look valid. Please try again."
+
+        else:
+            pending_details = {}
+            if requested_date:
+                pending_details["date"] = requested_date
+            if requested_slot:
+                pending_details["slot"] = requested_slot
+
+            if not requested_slot:
+                special_reply = (
+                    "Which delivery slot would you prefer: "
+                    "morning, afternoon or evening?"
+                )
+            else:
+                special_reply = (
+                    "Which eligible date would you prefer? "
+                    "Please choose today or a date within the next 3 days."
+                )
 
     shipment_row = db.get(Shipment, conversation.awb)
     brand = shipment_row.brand if shipment_row else None

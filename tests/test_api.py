@@ -504,3 +504,73 @@ def test_no_reply_sends_one_reminder_then_handoff(client, monkeypatch):
     third_data = third.json()
     assert third_data["messages"] == []
     assert third_data["human_takeover"] is True
+def test_reschedule_date_then_slot_across_messages(client, monkeypatch):
+    monkeypatch.setattr(
+        "app.main.parse_delivery_request",
+        lambda message: parse_delivery_request(
+            message,
+            today=date(2026, 12, 27),
+        ),
+    )
+
+    conversation_id = create_test_conversation(client, "DATE-FIRST")
+
+    started = client.post(
+        f"/api/conversations/{conversation_id}/intent",
+        json={"intent": "SLOT_REQUEST"},
+    )
+    assert started.status_code == 200
+    assert started.json()["state"] == "AWAITING_DETAILS"
+
+    first = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "29 December"},
+    )
+    assert first.status_code == 200
+    assert first.json()["state"] == "AWAITING_DETAILS"
+    assert "delivery slot" in first.json()["reply"].lower()
+
+    second = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "afternoon"},
+    )
+    assert second.status_code == 200
+    assert second.json()["state"] == "AWAITING_CONFIRMATION"
+    assert "29 December 2026" in second.json()["reply"]
+    assert "afternoon" in second.json()["reply"].lower()
+
+
+def test_reschedule_slot_then_date_across_messages(client, monkeypatch):
+    monkeypatch.setattr(
+        "app.main.parse_delivery_request",
+        lambda message: parse_delivery_request(
+            message,
+            today=date(2026, 12, 27),
+        ),
+    )
+
+    conversation_id = create_test_conversation(client, "SLOT-FIRST")
+
+    started = client.post(
+        f"/api/conversations/{conversation_id}/intent",
+        json={"intent": "SLOT_REQUEST"},
+    )
+    assert started.status_code == 200
+    assert started.json()["state"] == "AWAITING_DETAILS"
+
+    first = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "afternoon"},
+    )
+    assert first.status_code == 200
+    assert first.json()["state"] == "AWAITING_DETAILS"
+    assert "eligible date" in first.json()["reply"].lower()
+
+    second = client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"text": "29 December"},
+    )
+    assert second.status_code == 200
+    assert second.json()["state"] == "AWAITING_CONFIRMATION"
+    assert "29 December 2026" in second.json()["reply"]
+    assert "afternoon" in second.json()["reply"].lower()

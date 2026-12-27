@@ -96,6 +96,41 @@ def parse_delivery_request(
             return DeliveryRequest(
                 False, None, None, "invalid_date"
             )
+        # Parse dates containing month names, with or without a year.
+    if requested is None:
+        month_date_match = re.search(
+                        r"\b(\d{1,2})\s+"
+            r"(january|february|march|april|may|june|july|august|september|october|november|december)"
+            r"(?:\s+(\d{4}))?\b"
+            r"|\b(january|february|march|april|may|june|july|august|september|october|november|december)"
+            r"\s+(\d{1,2})(?:,?\s+(\d{4}))?\b",
+            text,
+        )
+
+        if month_date_match:
+            try:
+                if month_date_match.group(1):
+                    day = month_date_match.group(1)
+                    month = month_date_match.group(2)
+                    year = month_date_match.group(3) or str(today.year)
+                else:
+                    month = month_date_match.group(4)
+                    day = month_date_match.group(5)
+                    year = month_date_match.group(6) or str(today.year)
+
+                requested = datetime.strptime(
+                    f"{day} {month} {year}", "%d %B %Y"
+                ).date()
+
+            except ValueError:
+                try:
+                    requested = datetime.strptime(
+                        f"{day} {month} {year}", "%d %b %Y"
+                    ).date()
+                except ValueError:
+                    return DeliveryRequest(
+                        False, None, None, "invalid_date"
+                    )
 
     # Parse weekdays within the permitted window.
     if requested is None:
@@ -115,18 +150,18 @@ def parse_delivery_request(
                 requested = today + timedelta(days=offset)
                 break
 
-    if requested is None:
-        return DeliveryRequest(
-            False, None, None, "date_not_recognised"
-        )
-
-    # Extract delivery slot.
+        # Extract delivery slot before checking whether the date was recognised.
     slot = None
 
     for slot_name, patterns in SLOT_PATTERNS.items():
         if any(re.search(pattern, text) for pattern in patterns):
             slot = slot_name
             break
+
+    if requested is None:
+        return DeliveryRequest(
+            False, None, slot, "date_not_recognised"
+        )
 
     if slot is None:
         return DeliveryRequest(
