@@ -832,9 +832,15 @@ def get_ops_dashboard(
 def get_ops_conversations(
     _: None = Depends(verify_ops_key),
     db: Session = Depends(get_db),
+    awb: str | None = None,
 ):
+    query = db.query(Conversation)
+
+    if awb:
+        query = query.filter(Conversation.awb == awb.strip())
+
     conversations = (
-        db.query(Conversation)
+        query
         .order_by(Conversation.started_at.desc())
         .limit(100)
         .all()
@@ -851,6 +857,7 @@ def get_ops_conversations(
                 "outcome": conversation.outcome,
                 "human_takeover": conversation.human_takeover,
                 "pending_action": conversation.pending_action,
+                "pending_details": conversation.pending_details,
                 "started_at": conversation.started_at.isoformat(),
                 "resolved_at": (
                     conversation.resolved_at.isoformat()
@@ -860,7 +867,6 @@ def get_ops_conversations(
             for conversation in conversations
         ]
     }
-
 
 @app.post("/api/ops/conversations/{conversation_id}/takeover")
 def takeover_conversation(
