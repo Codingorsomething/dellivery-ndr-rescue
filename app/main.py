@@ -1,3 +1,5 @@
+import re
+import json
 
 import asyncio
 import hmac
@@ -22,8 +24,9 @@ from app.message_understanding import detect_intent, detect_language
 from app.llm_classifier import detect_intent_with_fallback
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment, ShipmentEvent
+from app.greetings import greeting_for
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
-from app.address_details import parse_address_details
+from app.address_details import parse_address_details, parse_free_address
 from app.execution_recovery import recover_interrupted_executions
 
 load_dotenv()
@@ -245,51 +248,43 @@ async def receive_customer_message(
     else:
        intent = await detect_intent_with_fallback(message_text)
 
-    address_details = None
+    override_reply = None
+    typed = parse_address_details(message_text)
+    free = typed or parse_free_address(message_text)
+    has_digits = bool(re.search(r"\d{5}", message_text))
+    closed = conversation.state not in (State.OPEN.value, State.AWAITING_DETAILS.value, State.AWAITING_CONFIRMATION.value)
 
-    if pending_address and intent not in {Intent.STOP, Intent.ABUSE}:
-        address_details = parse_address_details(message_text)
-
-        if address_details is None:
-            intent = Intent.UNKNOWN
-            special_reply = (
-                "Please send the corrected address in this format:\n"
-                "House number and street | Landmark | City | 6-digit pincode"
-            )
+    if not closed and intent not in {Intent.STOP, Intent.ABUSE, Intent.OFF_TOPIC} and (
+        (pending_address and (free or has_digits)) or (intent == Intent.ADDRESS_UPDATE and has_digits)
+    ):
+        known = json.loads(conversation.pending_details or "{}") if pending_address else {}
+        known.update(free)
+        tms = get_request_tms(getattr(app.state, "tms", None))
+        problem = None
+        if "pincode" not in free and has_digits:
+            known.pop("pincode", None)
+            problem = "That pincode looks incomplete. Please send the 6-digit pincode."
+        elif not all(k in known for k in ("line1", "landmark", "pincode")):
+            problem = "Please send your house number and street, a nearby landmark and the 6-digit pincode."
+        elif tms is None:
+            problem = "Address validation is temporarily unavailable. Please try again shortly."
         else:
-            tms = get_request_tms(getattr(app.state, "tms", None))
-
-            if tms is None:
-                intent = Intent.UNKNOWN
-                special_reply = (
-                    "Address validation is temporarily unavailable. "
-                    "Please try again shortly."
-                )
-            else:
-                try:
-                    pincode_result = await tms.pincode(
-                        address_details["pincode"]
-                    )
-
-                    if (
-                        pincode_result.get("valid") is True
-                        and pincode_result.get("serviceable") is True
-                    ):
-                        intent = Intent.DETAILS_PROVIDED
-                        pending_details = address_details
-                    else:
-                        intent = Intent.UNKNOWN
-                        special_reply = (
-                            "Sorry, delivery is not available at that pincode. "
-                            "Please check it and send the complete address again."
-                        )
-
-                except (TMSUnavailable, TMSRejected):
-                    intent = Intent.UNKNOWN
-                    special_reply = (
-                        "I couldn't validate that pincode right now. "
-                        "Please try again shortly."
-                    )
+            try:
+                check = await tms.pincode(known["pincode"])
+                if not (check.get("valid") is True and check.get("serviceable") is True):
+                    known.pop("pincode")
+                    problem = "Sorry, we can't deliver to that pincode. Please check it and send it again."
+                elif not known.get("city"):
+                    shipment_data = await tms.shipment(conversation.awb)
+                    known["city"] = (shipment_data.get("address") or {}).get("city", "")
+            except (TMSUnavailable, TMSRejected):
+                problem = "I couldn't validate that pincode right now. Please send it again shortly."
+        pending_details = known
+        intent = Intent.ADDRESS_UPDATE if problem else Intent.DETAILS_PROVIDED
+        override_reply = problem
+    elif pending_address and intent not in {Intent.STOP, Intent.ABUSE, Intent.OFF_TOPIC}:
+        intent = Intent.UNKNOWN
+        override_reply = "Please send your house number and street, a nearby landmark and the 6-digit pincode."
 
     db.add(
         Message(
@@ -302,6 +297,10 @@ async def receive_customer_message(
     conversation.language = language
     db.commit()
 
+    slot_followup = (
+        conversation.state == State.AWAITING_DETAILS.value
+        and conversation.pending_action == Action.SCHEDULE_REATTEMPT.value
+    )
     if intent == Intent.SLOT_REQUEST:
         parsed = parse_delivery_request(message_text)
 
@@ -393,7 +392,7 @@ async def receive_customer_message(
                 conversation.outcome = "OPT_OUT_TMS_SYNC_PENDING"
                 db.commit()
 
-    reply = decision.reply
+    reply = override_reply or decision.reply
 
     if special_reply:
         reply = special_reply + (reply or "")
@@ -512,9 +511,9 @@ async def start_evaluation_conversation(
         )
 
         if existing_message is None:
-            greeting = (
-                "Hello! We couldn't complete your delivery. "
-                "Would you like us to arrange another delivery attempt?"
+            greeting = greeting_for(
+                record.get("reason_code") or record.get("failure_reason"),
+                (record.get("customer") or {}).get("preferred_language"),
             )
 
             db.add(

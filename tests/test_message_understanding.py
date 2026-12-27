@@ -18,7 +18,7 @@ from app.message_understanding import detect_intent
     ("ஆம்", Intent.CONFIRM),
     ("No, don't do it", Intent.DENY),
     ("", Intent.UNKNOWN),
-    ("What's the cricket score?", Intent.UNKNOWN),
+    ("What's the cricket score?", Intent.OFF_TOPIC),
 ])
 def test_detect_intent(message, expected):
     assert detect_intent(message) == expected

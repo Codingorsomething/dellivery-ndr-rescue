@@ -37,3 +37,22 @@ def parse_address_details(message: str) -> dict | None:
         "city": city,
         "pincode": pincode,
     }
+
+def parse_free_address(message: str) -> dict:
+    """Pull whatever address parts a normal sentence contains. Runs locally."""
+    found = {}
+    pin = re.search(r"(?<!\d)[1-9]\d{5}(?!\d)", message)
+    if pin:
+        found["pincode"] = pin.group()
+    mark = (re.search(r"\b(?:near|landmark)\s+([^,.।]+)", message, re.I)
+            or re.search(r",\s*([^,]+?)\s*(?:ke paas|के पास|அருகில்)", message, re.I))
+    if mark:
+        found["landmark"] = mark.group(1).strip()
+        line = message[:mark.start()]
+        line = re.sub(r"^.*?full address:\s*", "", line, flags=re.I)
+        line = re.sub(r"^.*?missing[^.।]*[.।]\s*", "", line, flags=re.I)
+        line = re.sub(r"^.*?(wrong|galat|गलत|தவறு)[^.।,]*[.।]\s*", "", line, flags=re.I)
+        line = re.sub(r"^\s*(it is|the correct address is)\s+", "", line, flags=re.I).strip(" ,")
+        if line:
+            found["line1"] = line
+    return found

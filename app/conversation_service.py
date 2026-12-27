@@ -44,8 +44,11 @@ def process_intent(
     )
 
     # A complete delivery request goes directly to confirmation.
+    active = current_state in (State.OPEN, State.AWAITING_DETAILS, State.AWAITING_CONFIRMATION)
+
     if (
-        intent == Intent.SLOT_REQUEST
+        active
+        and intent == Intent.SLOT_REQUEST
         and pending_details
         and pending_details.get("date")
         and pending_details.get("slot")
@@ -70,9 +73,10 @@ def process_intent(
     # A corrected address must be shown back to the customer
     # for explicit confirmation before any TMS write.
     if (
-        intent == Intent.DETAILS_PROVIDED
-        and pending_action == Action.UPDATE_ADDRESS
+        active
+        and intent == Intent.DETAILS_PROVIDED
         and pending_details
+        and "pincode" in pending_details
     ):
         line1 = pending_details["line1"]
         landmark = pending_details["landmark"]

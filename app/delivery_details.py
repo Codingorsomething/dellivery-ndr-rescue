@@ -22,7 +22,7 @@ SLOT_PATTERNS = {
         r"காலை",
     ],
     "afternoon": [
-        r"\bafternoon\b", r"\bnoon\b", r"\bdupehar\b",
+        r"\bafternoon\b", r"\bnoon\b", r"\bdupehar\b", r"\bdopahar\b", r"\bdupahar\b", r"மதியம்",
         r"दोपहर", r"பிற்பகல்",
     ],
     "evening": [
@@ -54,13 +54,13 @@ def parse_delivery_request(
     text = message.lower().strip()
 
     # Parse relative dates.
-    if re.search(r"\b(parso|day after tomorrow)\b", text):
+    if re.search(r"\b(parso|day after tomorrow)\b|परसों|நாளை மறுநாள்", text):
         requested = today + timedelta(days=2)
 
-    elif re.search(r"\b(kal|tomorrow)\b", text):
+    elif re.search(r"\b(kal|tomorrow)\b|कल|நாளை", text):
         requested = today + timedelta(days=1)
 
-    elif re.search(r"\b(today|aaj)\b", text):
+    elif re.search(r"\b(today|aaj)\b|आज|இன்று", text):
         requested = today
 
     else:
