@@ -25,7 +25,7 @@ from app.llm_classifier import detect_intent_with_fallback
 from app.delivery_details import parse_delivery_request
 from app.models import Conversation, Message, Shipment, ShipmentEvent
 from app.greetings import greeting_for
-from app.brand_config import brand_settings, is_allowed
+from app.brand_config import all_brand_settings, brand_settings, is_allowed
 from app.costs import RESCUED, cost_report, llm_calls
 from app.action_executor import handoff
 from app.evaluation import EvaluationSessions, use_tms, get_request_tms
@@ -848,6 +848,11 @@ def get_ops_dashboard(
         "rescued_shipments": rescued,
         "confirmed_rto": rto,
     }
+
+
+@app.get("/api/ops/brands")
+def get_ops_brands(_: None = Depends(verify_ops_key)):
+    return all_brand_settings()
 
 
 @app.get("/api/ops/costs")

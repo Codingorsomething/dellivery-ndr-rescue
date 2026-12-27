@@ -12,8 +12,12 @@ NEEDS = {
 }
 
 
+def all_brand_settings() -> dict:
+    return json.loads(Path(os.getenv("BRAND_CONFIG", DEFAULT_PATH)).read_text(encoding="utf-8"))
+
+
 def brand_settings(brand: str | None) -> dict:
-    data = json.loads(Path(os.getenv("BRAND_CONFIG", DEFAULT_PATH)).read_text(encoding="utf-8"))
+    data = all_brand_settings()
     overrides = {k.lower(): v for k, v in data.get("brands", {}).items()}
     return {**data["default"], **overrides.get((brand or "").lower(), {})}
 

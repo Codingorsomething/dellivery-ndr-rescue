@@ -2,6 +2,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
+import CostPanel from "./CostPanel";
 
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -195,6 +196,8 @@ export default function OpsDashboard() {
             ))}
           </div>
         </section>
+
+        {metrics && <CostPanel apiUrl={API_URL} apiKey={apiKey} refresh={metrics} />}
 
         <section className="overflow-hidden rounded-2xl border bg-white shadow-sm">
           <div className="border-b p-5">
