@@ -67,23 +67,35 @@ def parse_delivery_request(
         requested = None
 
     # Parse explicit DD-MM-YYYY or DD/MM/YYYY.
+        # Parse explicit DD-MM-YYYY, DD/MM/YYYY or YYYY-MM-DD.
     if requested is None:
-        match = re.search(
+        iso_match = re.search(
+            r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b",
+            text,
+        )
+
+        dmy_match = re.search(
             r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b",
             text,
         )
 
-        if match:
-            try:
+        try:
+            if iso_match:
                 requested = date(
-                    int(match.group(3)),
-                    int(match.group(2)),
-                    int(match.group(1)),
+                    int(iso_match.group(1)),
+                    int(iso_match.group(2)),
+                    int(iso_match.group(3)),
                 )
-            except ValueError:
-                return DeliveryRequest(
-                    False, None, None, "invalid_date"
+            elif dmy_match:
+                requested = date(
+                    int(dmy_match.group(3)),
+                    int(dmy_match.group(2)),
+                    int(dmy_match.group(1)),
                 )
+        except ValueError:
+            return DeliveryRequest(
+                False, None, None, "invalid_date"
+            )
 
     # Parse weekdays within the permitted window.
     if requested is None:
